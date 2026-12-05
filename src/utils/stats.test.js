@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   computeSessionDurationMs,
   aggregateMsByDayFromSegments,
+  aggregateMsByDayAndProjectFromSegments,
   getMonthBounds,
   getRangeBounds,
 } from './stats.js'
@@ -125,6 +126,119 @@ describe('aggregateMsByDayFromSegments', () => {
     const rangeEnd = dayEnd(y, m, d)
     const result = aggregateMsByDayFromSegments(sessions, map, rangeStart, rangeEnd, rangeEnd)
     expect(result['2025-06-15']).toBe(3600000)
+  })
+
+  it('范围内无记录的日子也输出 key（值为 0）', () => {
+    const y = 2025
+    const m = 6
+    const sessions = [{ id: 's1', startAt: dayStart(y, m, 10), endAt: dayStart(y, m, 10) + 60000 }]
+    const map = new Map()
+    map.set('s1', [{ startAt: dayStart(y, m, 10), endAt: dayStart(y, m, 10) + 60000 }])
+    const result = aggregateMsByDayFromSegments(sessions, map, dayStart(y, m, 8), dayEnd(y, m, 12), dayEnd(y, m, 12))
+    expect(result['2025-06-08']).toBe(0)
+    expect(result['2025-06-09']).toBe(0)
+    expect(result['2025-06-10']).toBe(60000)
+    expect(result['2025-06-11']).toBe(0)
+    expect(result['2025-06-12']).toBe(0)
+    expect(Object.keys(result)).toHaveLength(5)
+  })
+
+  it('segment 起点早于范围时按范围起点截断', () => {
+    const y = 2025
+    const m = 6
+    const d = 15
+    const segStart = dayStart(y, m, d - 1) + 20 * 3600000 // 前一日 20:00
+    const segEnd = dayStart(y, m, d) + 2 * 3600000 // 当日 02:00
+    const sessions = [{ id: 's1', startAt: segStart, endAt: segEnd }]
+    const map = new Map()
+    map.set('s1', [{ startAt: segStart, endAt: segEnd }])
+    const result = aggregateMsByDayFromSegments(sessions, map, dayStart(y, m, d), dayEnd(y, m, d), segEnd)
+    expect(result['2025-06-14']).toBeUndefined()
+    expect(result['2025-06-15']).toBe(2 * 3600000)
+  })
+
+  it('进行中 segment（endAt 为 null）以 now 收尾', () => {
+    const y = 2025
+    const m = 6
+    const d = 15
+    const segStart = dayStart(y, m, d) + 23 * 3600000
+    const sessions = [{ id: 's1', startAt: segStart, endAt: null }]
+    const map = new Map()
+    map.set('s1', [{ startAt: segStart, endAt: null }])
+    const now = dayStart(y, m, d) + 23.5 * 3600000
+    const result = aggregateMsByDayFromSegments(sessions, map, dayStart(y, m, d), dayEnd(y, m, d), now)
+    expect(result['2025-06-15']).toBe(0.5 * 3600000)
+  })
+})
+
+describe('aggregateMsByDayAndProjectFromSegments', () => {
+  function dayStart(y, m, d) {
+    return new Date(y, m - 1, d, 0, 0, 0, 0).getTime()
+  }
+
+  function dayEnd(y, m, d) {
+    return new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+  }
+
+  const names = new Map([
+    ['p1', '钢琴'],
+    ['p2', '乐理'],
+  ])
+
+  it('同一项目按天分摊，不同项目互不混算', () => {
+    const y = 2025
+    const m = 6
+    const d = 15
+    const sessions = [{ id: 's1', startAt: dayStart(y, m, d), endAt: dayEnd(y, m, d) }]
+    const map = new Map()
+    map.set('s1', [
+      { startAt: dayStart(y, m, d), endAt: dayStart(y, m, d) + 3600000, projectId: 'p1' },
+      { startAt: dayStart(y, m, d) + 3600000, endAt: dayStart(y, m, d) + 5400000, projectId: 'p2' },
+    ])
+    const result = aggregateMsByDayAndProjectFromSegments(sessions, map, names, dayStart(y, m, d), dayEnd(y, m, d), dayEnd(y, m, d))
+    expect(result.get('2025-06-15').get('p1')).toBe(3600000)
+    expect(result.get('2025-06-15').get('p2')).toBe(1800000)
+  })
+
+  it('跨日 segment 按自然日拆分到各项目', () => {
+    const y = 2025
+    const m = 6
+    const segStart = dayStart(y, m, 15) + 22 * 3600000
+    const segEnd = dayStart(y, m, 16) + 2 * 3600000
+    const sessions = [{ id: 's1', startAt: segStart, endAt: segEnd }]
+    const map = new Map()
+    map.set('s1', [{ startAt: segStart, endAt: segEnd, projectId: 'p1' }])
+    const result = aggregateMsByDayAndProjectFromSegments(sessions, map, names, dayStart(y, m, 15), dayEnd(y, m, 16), segEnd)
+    // 当日 22:00～23:59:59.999 = 7199999ms（与 aggregateMsByDayFromSegments 跨日拆分口径一致）
+    expect(result.get('2025-06-15').get('p1')).toBe(7199999)
+    expect(result.get('2025-06-16').get('p1')).toBe(2 * 3600000)
+  })
+
+  it('未知项目（projectNameById 中不存在）不统计', () => {
+    const y = 2025
+    const m = 6
+    const d = 15
+    const sessions = [{ id: 's1', startAt: dayStart(y, m, d), endAt: dayEnd(y, m, d) }]
+    const map = new Map()
+    map.set('s1', [
+      { startAt: dayStart(y, m, d), endAt: dayStart(y, m, d) + 60000, projectId: 'ghost' },
+      { startAt: dayStart(y, m, d), endAt: null, projectId: null },
+    ])
+    const result = aggregateMsByDayAndProjectFromSegments(sessions, map, names, dayStart(y, m, d), dayEnd(y, m, d), dayEnd(y, m, d))
+    expect(result.has('2025-06-15')).toBe(false)
+  })
+
+  it('segment 起点早于范围时按范围起点截断', () => {
+    const y = 2025
+    const m = 6
+    const segStart = dayStart(y, m, 14) + 22 * 3600000
+    const segEnd = dayStart(y, m, 15) + 2 * 3600000
+    const sessions = [{ id: 's1', startAt: segStart, endAt: segEnd }]
+    const map = new Map()
+    map.set('s1', [{ startAt: segStart, endAt: segEnd, projectId: 'p1' }])
+    const result = aggregateMsByDayAndProjectFromSegments(sessions, map, names, dayStart(y, m, 15), dayEnd(y, m, 15), segEnd)
+    expect(result.has('2025-06-14')).toBe(false)
+    expect(result.get('2025-06-15').get('p1')).toBe(2 * 3600000)
   })
 })
 

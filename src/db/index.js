@@ -4,20 +4,26 @@ const DB_NAME =
   import.meta.env.DEV ? 'minimalist-time-tracker-dev' : 'minimalist-time-tracker'
 const DB_VERSION = 2
 
-export async function getDB() {
-  return openDB(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      if (!db.objectStoreNames.contains('projects')) {
-        db.createObjectStore('projects', { keyPath: 'id' })
-      }
-      if (!db.objectStoreNames.contains('sessions')) {
-        db.createObjectStore('sessions', { keyPath: 'id' })
-      }
-      if (!db.objectStoreNames.contains('segments')) {
-        db.createObjectStore('segments', { keyPath: 'id' })
-      }
-    },
-  })
+// 缓存连接：每个操作都重新 openDB 会在高频读（如统计页聚合）时反复建连，移动端开销明显
+let dbPromise = null
+
+export function getDB() {
+  if (!dbPromise) {
+    dbPromise = openDB(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains('projects')) {
+          db.createObjectStore('projects', { keyPath: 'id' })
+        }
+        if (!db.objectStoreNames.contains('sessions')) {
+          db.createObjectStore('sessions', { keyPath: 'id' })
+        }
+        if (!db.objectStoreNames.contains('segments')) {
+          db.createObjectStore('segments', { keyPath: 'id' })
+        }
+      },
+    })
+  }
+  return dbPromise
 }
 
 function genId() {
@@ -198,6 +204,27 @@ export async function getSegmentsBySessionId(sessionId) {
   const db = await getDB()
   const all = await db.getAll('segments')
   return all.filter((s) => s.sessionId === sessionId).sort((a, b) => a.startAt - b.startAt)
+}
+
+/** 一次全量读取后按 sessionId 分组（组内按 startAt 升序）。
+ * 供统计页等需要「全部 session 的 segments」的场景使用：
+ * 旧的「逐 session 调 getSegmentsBySessionId」会做 N 次全表扫描，session 多时在手机上要卡数秒。 */
+export async function getSegmentsGroupedBySession() {
+  const db = await getDB()
+  const all = await db.getAll('segments')
+  const map = new Map()
+  for (const seg of all) {
+    let list = map.get(seg.sessionId)
+    if (!list) {
+      list = []
+      map.set(seg.sessionId, list)
+    }
+    list.push(seg)
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => a.startAt - b.startAt)
+  }
+  return map
 }
 
 export async function getSegment(id) {

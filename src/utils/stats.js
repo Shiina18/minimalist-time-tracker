@@ -16,6 +16,9 @@ export function computeSessionDurationMs(session, segments, now) {
 
 /**
  * 按自然日聚合时长，基于 segments（总时长 = segment 总和）。
+ * 实现：按 segment 把时长分摊到其覆盖的各天（一段通常只跨 1~2 天），
+ * 而不是「逐天 × 全部 segment」双重循环——年视图下后者在移动端会卡数秒。
+ * 输出与旧实现一致：范围内每天都有 key（无记录为 0）。
  * @param {Array<{ id: string, startAt: number, endAt: number | null }>} sessions
  * @param {Map<string, Array<{ startAt: number, endAt: number | null }>>} sessionSegmentsMap - sessionId -> segments
  * @param {number} rangeStart
@@ -25,28 +28,88 @@ export function computeSessionDurationMs(session, segments, now) {
  */
 export function aggregateMsByDayFromSegments(sessions, sessionSegmentsMap, rangeStart, rangeEnd, now) {
   const out = Object.create(null)
+  const dayMs = 24 * 60 * 60 * 1000
+
+  // 先铺出范围内每一天，保证 key 集合与范围一致
   const startD = new Date(rangeStart)
   const endD = new Date(rangeEnd)
-  const dayMs = 24 * 60 * 60 * 1000
   for (
     let d = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate());
     d.getTime() <= endD.getTime();
     d.setDate(d.getDate() + 1)
   ) {
-    const dayStart = d.getTime()
-    const dayEnd = dayStart + dayMs - 1
-    const key = formatDateKey(dayStart)
-    let ms = 0
-    for (const s of sessions) {
-      const segments = sessionSegmentsMap.get(s.id) ?? []
-      for (const seg of segments) {
-        const segEnd = seg.endAt != null ? seg.endAt : now
-        const start = Math.max(seg.startAt, dayStart)
-        const end = Math.min(segEnd, dayEnd)
-        if (end > start) ms += end - start
+    out[formatDateKey(d.getTime())] = 0
+  }
+
+  for (const s of sessions) {
+    const segments = sessionSegmentsMap.get(s.id) ?? []
+    for (const seg of segments) {
+      const segEnd = seg.endAt != null ? seg.endAt : now
+      if (segEnd <= seg.startAt) continue
+      // 调用方传入的范围均与当地 0 点对齐（getMonthBounds / getLast7DaysBounds / getRangeBounds），
+      // 因此先夹到范围再按天夹取，与旧的「逐天 [0点, 23:59:59.999] 夹取」结果一致
+      const from = Math.max(seg.startAt, rangeStart)
+      const to = Math.min(segEnd, rangeEnd)
+      if (to <= from) continue
+      const day = new Date(from)
+      day.setHours(0, 0, 0, 0)
+      while (day.getTime() <= to) {
+        const dayStart = day.getTime()
+        const start = Math.max(from, dayStart)
+        const end = Math.min(to, dayStart + dayMs - 1)
+        if (end > start) {
+          out[formatDateKey(dayStart)] += end - start
+        }
+        day.setDate(day.getDate() + 1)
       }
     }
-    out[key] = ms
+  }
+  return out
+}
+
+/**
+ * 按「天 × 项目」聚合时长，返回 Map<dateKey, Map<projectId, ms>>。
+ * 与 aggregateMsByDayFromSegments 同思路：按 segment 分摊，避免周视图逐天全量扫描。
+ * 只统计 projectNameById 中存在的项目；进行中 segment 以 now 收尾。
+ * @param {Array<{ id: string, startAt: number, endAt: number | null }>} sessions
+ * @param {Map<string, Array<{ startAt: number, endAt: number | null }>>} sessionSegmentsMap
+ * @param {Map<string, string>} projectNameById - projectId -> 项目名
+ * @param {number} rangeStart
+ * @param {number} rangeEnd
+ * @param {number} now
+ * @returns {Map<string, Map<string, number>>}
+ */
+export function aggregateMsByDayAndProjectFromSegments(sessions, sessionSegmentsMap, projectNameById, rangeStart, rangeEnd, now) {
+  const out = new Map()
+  const dayMs = 24 * 60 * 60 * 1000
+  for (const s of sessions) {
+    const segments = sessionSegmentsMap.get(s.id) ?? []
+    for (const seg of segments) {
+      const projectId = seg.projectId
+      if (!projectId || !projectNameById.has(projectId)) continue
+      const segEnd = seg.endAt != null ? seg.endAt : now
+      if (segEnd <= seg.startAt) continue
+      const from = Math.max(seg.startAt, rangeStart)
+      const to = Math.min(segEnd, rangeEnd)
+      if (to <= from) continue
+      const day = new Date(from)
+      day.setHours(0, 0, 0, 0)
+      while (day.getTime() <= to) {
+        const dayStart = day.getTime()
+        const start = Math.max(from, dayStart)
+        const end = Math.min(to, dayStart + dayMs - 1)
+        if (end > start) {
+          const key = formatDateKey(dayStart)
+          let dayMap = out.get(key)
+          if (!dayMap) {
+            dayMap = new Map()
+            out.set(key, dayMap)
+          }
+          dayMap.set(projectId, (dayMap.get(projectId) ?? 0) + (end - start))
+        }
+        day.setDate(day.getDate() + 1)
+      }
+    }
   }
   return out
 }
