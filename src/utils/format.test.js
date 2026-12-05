@@ -24,13 +24,13 @@ describe('formatDurationShort', () => {
     expect(formatDurationShort(0)).toBe('0')
     expect(formatDurationShort(45000)).toBe('0')
   })
-  it('1 分钟以上不足 1 小时用分钟', () => {
-    expect(formatDurationShort(60000)).toBe('1m')
-    expect(formatDurationShort(30 * 60000)).toBe('30m')
+  it('1 分钟以上不足 1 小时用分钟（数字与单位间为细空格 \\u2009）', () => {
+    expect(formatDurationShort(60000)).toBe('1\u2009m')
+    expect(formatDurationShort(30 * 60000)).toBe('30\u2009m')
   })
   it('1 小时及以上用小数点小时', () => {
-    expect(formatDurationShort(3600000)).toBe('1.0 h')
-    expect(formatDurationShort(3660000)).toBe('1.0 h')
-    expect(formatDurationShort((6 * 60 + 42) * 60000)).toBe('6.7 h')
+    expect(formatDurationShort(3600000)).toBe('1.0\u2009h')
+    expect(formatDurationShort(3660000)).toBe('1.0\u2009h')
+    expect(formatDurationShort((6 * 60 + 42) * 60000)).toBe('6.7\u2009h')
   })
 })
