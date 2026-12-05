@@ -1,6 +1,16 @@
 <template>
   <div class="stats">
-    <h1 class="page-title">统计</h1>
+    <div class="page-header">
+      <h1 class="page-title">统计</h1>
+      <button
+        type="button"
+        class="share-btn"
+        :disabled="shareBusy"
+        @click="onShare"
+      >
+        {{ shareBusy ? '生成中…' : '分享' }}
+      </button>
+    </div>
     <div class="stats-tabs">
       <button
         type="button"
@@ -259,6 +269,19 @@
         </div>
       </section>
     </template>
+
+    <!-- 系统分享不可用时的兜底：预览长图，可长按保存或直接下载 -->
+    <div v-if="shareImage" class="modal-overlay" @click.self="closeShare">
+      <div class="share-modal">
+        <div class="share-preview-wrap">
+          <img :src="shareImage" class="share-preview" alt="统计长图" />
+        </div>
+        <div class="share-modal-actions">
+          <button type="button" class="share-action-ghost" @click="closeShare">关闭</button>
+          <button type="button" class="share-action-primary" @click="downloadShareImage">保存图片</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -275,16 +298,18 @@ import {
   Legend,
 } from 'chart.js'
 import ChartDataLabels from 'chartjs-plugin-datalabels'
-import { getAllSessions, getSegmentsBySessionId, getAllProjects } from '../db/index.js'
+import { getAllSessions, getSegmentsGroupedBySession, getAllProjects } from '../db/index.js'
 import { formatDate, formatDuration, formatDurationShort, formatDurationMinutes } from '../utils/format.js'
 import {
   aggregateMsByDayFromSegments,
+  aggregateMsByDayAndProjectFromSegments,
   getMonthBounds,
   getYearBounds,
   getLast7DaysBounds,
   getRangeBounds,
 } from '../utils/stats.js'
 import { toDateInputValue } from '../utils/datetime.js'
+import { renderStatsShareImage } from '../utils/shareImage.js'
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend, ChartDataLabels)
 
@@ -447,8 +472,10 @@ const weekAvgPerDayMs = computed(() => {
   return n > 0 ? Math.round(weekTotalMs.value / n) : 0
 })
 
+const projectNameById = computed(() => new Map(projects.value.map((p) => [p.id, p.name])))
+
 function aggregateByProjectInRange(rangeStart, rangeEnd, nowTs) {
-  const projectIds = new Set(projects.value.map((p) => p.id))
+  const names = projectNameById.value
   const map = new Map()
   const add = (id, name, ms) => {
     if (!map.has(id)) map.set(id, { projectId: id, name, ms: 0 })
@@ -457,16 +484,14 @@ function aggregateByProjectInRange(rangeStart, rangeEnd, nowTs) {
   for (const s of sessions.value) {
     const segments = sessionSegments.value.get(s.id) ?? []
     for (const seg of segments) {
-      if (seg.projectId && projectIds.has(seg.projectId)) {
+      if (seg.projectId && names.has(seg.projectId)) {
         const segStart = Math.max(seg.startAt, rangeStart)
         const segEnd =
           seg.endAt != null
             ? Math.min(seg.endAt, rangeEnd)
             : Math.min(rangeEnd, nowTs)
         if (segEnd > segStart) {
-          const name =
-            projects.value.find((p) => p.id === seg.projectId)?.name ?? seg.projectId
-          add(seg.projectId, name, segEnd - segStart)
+          add(seg.projectId, names.get(seg.projectId) ?? seg.projectId, segEnd - segStart)
         }
       }
     }
@@ -504,13 +529,30 @@ const weekDayCells = computed(() => {
   const daily = dailyByWeek.value
   const nowTs = Date.now()
   const dayMs = 24 * 60 * 60 * 1000
+  // 一次按 segment 分摊出「天 × 项目」，替代旧的逐天全量扫描
+  const msByDayProject = aggregateMsByDayAndProjectFromSegments(
+    sessions.value,
+    sessionSegments.value,
+    projectNameById.value,
+    start,
+    end,
+    nowTs,
+  )
   const cells = []
   for (let t = start; t <= end; t += dayMs) {
     const d = new Date(t)
     const key = dateKey(d.getFullYear(), d.getMonth(), d.getDate())
-    const dayStart = t
-    const dayEnd = t + dayMs - 1
-    let byProject = aggregateByProjectInRange(dayStart, dayEnd, nowTs)
+    const dayMap = msByDayProject.get(key)
+    let byProject = []
+    if (dayMap) {
+      byProject = [...dayMap.entries()]
+        .map(([projectId, ms]) => ({
+          projectId,
+          name: projectNameById.value.get(projectId) ?? projectId,
+          ms,
+        }))
+        .sort((a, b) => b.ms - a.ms)
+    }
     const ms = daily[key] ?? 0
     const sumByProject = byProject.reduce((a, p) => a + p.ms, 0)
     if (ms > sumByProject && ms > 0) {
@@ -786,6 +828,139 @@ const weekRangeLabel = computed(() => {
   return `${a.getFullYear()} 年 ${a.getMonth() + 1} 月 ${a.getDate()} 日 — ${b.getMonth() + 1} 月 ${b.getDate()} 日`
 })
 
+// --- 分享长图 ---
+const shareBusy = ref(false)
+const shareImage = ref('')
+
+/** 组装当前视图的长图数据；时长文案一律走页面在用的格式化函数，不另造格式 */
+function buildSharePayload() {
+  const tabLabel = { week: '周度', month: '月度', year: '年度' }[tab.value]
+  const base = { tab: tab.value, tabLabel, periodLabel: '' }
+
+  if (tab.value === 'week') {
+    base.periodLabel = weekRangeLabel.value
+    base.granularity = weekGranularityLabel.value
+    base.stats = [
+      { value: String(weekRecordDays.value), label: '记录天数' },
+      { value: formatDurationShort(weekAvgPerDayMs.value), label: '平均每天' },
+      { value: formatDurationShort(weekTotalMs.value), label: '总时长' },
+    ]
+    base.week = {
+      legend: weekChartLegendItems.value.map((item) => ({ name: item.name, color: item.color })),
+      buckets: weekGroupedBuckets.value.map((b) => {
+        const segsByProject = new Map(
+          weekChartSegments(b).map((s) => [s.projectId, Math.round(s.ms / 60000)]),
+        )
+        return {
+          label: b.label,
+          totalMin: Math.round(b.ms / 60000),
+          // 与 Chart.js 数据集顺序一致：按图例顺序堆叠
+          segs: weekChartLegendItems.value
+            .map((item) => ({
+              min: segsByProject.get(item.projectId) ?? 0,
+              color: item.color,
+            }))
+            .filter((seg) => seg.min > 0),
+        }
+      }),
+      projects: weekProjectTotalsWithPercent.value.map((p) => ({
+        name: p.name,
+        duration: formatDuration(p.ms),
+        percent: p.percent,
+        ratio: weekTotalMs.value ? p.ms / weekTotalMs.value : 0,
+        color: weekProjectColors[weekProjectColorIndex(p.projectId)] ?? weekProjectColors[0],
+      })),
+      notes: weekNotesEntries.value,
+    }
+    return base
+  }
+
+  if (tab.value === 'month') {
+    base.periodLabel = monthLabel.value
+    base.stats = [
+      { value: String(recordDays.value), label: '记录天数' },
+      { value: formatDurationShort(monthAvgPerDayMs.value), label: '平均每天' },
+      { value: formatDurationShort(totalMs.value), label: '总时长' },
+    ]
+    base.month = {
+      weekdays,
+      cells: monthCalendarCells.value.map((c) =>
+        c.empty ? { empty: true } : { day: c.day, ms: c.ms || 0, duration: formatDurationShort(c.ms || 0) },
+      ),
+      projects: byProject.value.map((p) => ({
+        name: p.name,
+        duration: formatDuration(p.ms),
+        ratio: totalMs.value ? p.ms / totalMs.value : 0,
+      })),
+    }
+    return base
+  }
+
+  base.periodLabel = `${selectedYear.value} 年`
+  base.stats = [
+    { value: String(yearRecordDays.value), label: '记录天数' },
+    { value: formatDurationShort(yearAvgPerWeekMs.value), label: '平均每周' },
+    { value: formatDurationShort(yearTotalMs.value), label: '总时长' },
+  ]
+  base.year = {
+    rows: yearRows.value.map((r) => ({
+      month: r.month,
+      days: r.days.map((d) => (d.empty ? { empty: true } : { ms: d.ms || 0 })),
+    })),
+  }
+  return base
+}
+
+function dataUrlToFile(dataUrl, filename) {
+  const [meta, encoded] = dataUrl.split(',')
+  const mime = /data:(.*?);base64/.exec(meta)?.[1] || 'image/png'
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return new File([bytes], filename, { type: mime })
+}
+
+async function onShare() {
+  if (shareBusy.value) return
+  shareBusy.value = true
+  try {
+    // 渲染为同步绘制；先让「生成中…」上屏再绘制
+    await nextTick()
+    const payload = buildSharePayload()
+    const dataUrl = renderStatsShareImage(payload)
+    const file = dataUrlToFile(dataUrl, `统计-${payload.tabLabel}-${toDateInputValue(Date.now())}.png`)
+    // 优先系统分享（手机上的主要路径）；取消分享不视为错误
+    if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] })
+        return
+      } catch (err) {
+        if (err?.name === 'AbortError') return
+        // 其他错误走下方预览兜底
+      }
+    }
+    shareImage.value = dataUrl
+  } catch (err) {
+    console.error('生成分享图失败', err)
+  } finally {
+    shareBusy.value = false
+  }
+}
+
+function closeShare() {
+  shareImage.value = ''
+}
+
+function downloadShareImage() {
+  if (!shareImage.value) return
+  const a = document.createElement('a')
+  a.href = shareImage.value
+  a.download = `统计-${{ week: '周度', month: '月度', year: '年度' }[tab.value]}-${toDateInputValue(Date.now())}.png`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
 const monthBounds = computed(() =>
   getMonthBounds(selectedYear.value, selectedMonth.value),
 )
@@ -997,32 +1172,8 @@ const yearRows = computed(() => {
 })
 
 const byProject = computed(() => {
-  const { start: rangeStart, end: rangeEnd } = monthBounds.value
-  const nowTs = Date.now()
-  const projectIds = new Set(projects.value.map((p) => p.id))
-  const map = new Map()
-  const add = (id, name, ms) => {
-    if (!map.has(id)) map.set(id, { projectId: id, name, ms: 0 })
-    map.get(id).ms += ms
-  }
-  for (const s of sessions.value) {
-    const segments = sessionSegments.value.get(s.id) ?? []
-    for (const seg of segments) {
-      if (seg.projectId && projectIds.has(seg.projectId)) {
-        const segStart = Math.max(seg.startAt, rangeStart)
-        const segEnd =
-          seg.endAt != null
-            ? Math.min(seg.endAt, rangeEnd)
-            : Math.min(rangeEnd, nowTs)
-        if (segEnd > segStart) {
-          const name =
-            projects.value.find((p) => p.id === seg.projectId)?.name ?? seg.projectId
-          add(seg.projectId, name, segEnd - segStart)
-        }
-      }
-    }
-  }
-  return [...map.values()].sort((a, b) => b.ms - a.ms)
+  const { start, end } = monthBounds.value
+  return aggregateByProjectInRange(start, end, Date.now())
 })
 
 function heatClass(ms) {
@@ -1035,13 +1186,15 @@ function heatClass(ms) {
 }
 
 async function load() {
-  sessions.value = await getAllSessions()
-  projects.value = await getAllProjects()
-  const map = new Map()
-  for (const s of sessions.value) {
-    map.set(s.id, await getSegmentsBySessionId(s.id))
-  }
-  sessionSegments.value = map
+  // segments 一次取全并分组：旧的逐 session 查询会做 N 次全表扫描，session 多时手机上要卡数秒
+  const [sessionList, projectList, segmentMap] = await Promise.all([
+    getAllSessions(),
+    getAllProjects(),
+    getSegmentsGroupedBySession(),
+  ])
+  sessions.value = sessionList
+  projects.value = projectList
+  sessionSegments.value = segmentMap
   scheduleWeekChartResize()
 }
 
@@ -1114,6 +1267,92 @@ onBeforeUnmount(() => {
 <style scoped>
 .stats {
   padding: 0.25rem 0;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.page-header .page-title {
+  margin-bottom: 0.35rem;
+}
+
+.share-btn {
+  flex-shrink: 0;
+  padding: 0.45rem 0.9rem;
+  min-height: var(--touch-min);
+  font-size: var(--fs-body-sm);
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.share-btn:disabled {
+  opacity: 0.6;
+}
+
+/* 兜底预览弹层：沿用应用 modal 的观感（.modal-overlay 同 SessionDetailView） */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 1rem;
+}
+
+.share-modal {
+  width: 100%;
+  max-width: 320px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  background: var(--surface);
+  border-radius: var(--radius);
+  padding: 1rem;
+}
+
+.share-preview-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg);
+  border-radius: 10px;
+}
+
+.share-preview {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.share-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.share-action-ghost {
+  padding: 0.5rem 0.9rem;
+  border-radius: var(--radius);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.share-action-primary {
+  padding: 0.5rem 0.9rem;
+  border-radius: var(--radius);
+  font-weight: 500;
+  background: var(--accent);
+  color: #fff;
 }
 
 .page-title {
